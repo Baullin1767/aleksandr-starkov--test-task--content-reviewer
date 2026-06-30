@@ -88,6 +88,23 @@ def test_create_approval_request(client):
     assert data["reviewerUserIds"] == ["usr_1", "usr_2"]
 
 
+def test_create_normalizes_whitespace(client):
+    response = create_request(
+        client,
+        payload=create_payload(
+            sourceId="  pub_123  ",
+            title="  Instagram reel draft  ",
+            reviewerUserIds=[" usr_1 ", "usr_2  "],
+        ),
+    )
+
+    assert response.status_code == 201
+    data = response.json()
+    assert data["sourceId"] == "pub_123"
+    assert data["title"] == "Instagram reel draft"
+    assert data["reviewerUserIds"] == ["usr_1", "usr_2"]
+
+
 def test_create_requires_permission(client):
     response = client.post(
         "/api/v1/workspaces/ws_1/approval-requests",
@@ -274,6 +291,31 @@ def test_idempotent_decision_does_not_duplicate_side_effects(client):
     assert count_rows(client, OutboxEvent) == 2
 
 
+def test_decision_idempotency_key_is_scoped_to_request(client):
+    first_request_id = create_request(client, key="first-create").json()["id"]
+    second_request_id = create_request(client, key="second-create").json()["id"]
+    request_headers = {**headers(actions="approval:decide"), "Idempotency-Key": "approve-once"}
+    payload = {"comment": "Approved"}
+
+    first = client.post(
+        f"/api/v1/workspaces/ws_1/approval-requests/{first_request_id}/approve",
+        headers=request_headers,
+        json=payload,
+    )
+    second = client.post(
+        f"/api/v1/workspaces/ws_1/approval-requests/{second_request_id}/approve",
+        headers=request_headers,
+        json=payload,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["id"] == first_request_id
+    assert second.json()["id"] == second_request_id
+    assert count_rows(client, AuditLog) == 4
+    assert count_rows(client, OutboxEvent) == 4
+
+
 def test_sensitive_fields_are_not_leaked_in_response_or_event_payload(client):
     payload = create_payload(
         sourceId="https://provider.example.com/file?token=abc123",
@@ -298,4 +340,3 @@ def test_sensitive_fields_are_not_leaked_in_response_or_event_payload(client):
     assert "provider.example.com" not in serialized_event
     assert "supersecretvalue" not in serialized_event
     assert "abcdef1234567890abcdef1234567890" not in serialized_event
-

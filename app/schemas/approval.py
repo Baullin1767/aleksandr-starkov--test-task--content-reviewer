@@ -37,16 +37,18 @@ class CreateApprovalRequest(CamelModel):
     @field_validator("source_id", "title")
     @classmethod
     def non_blank(cls, value: str) -> str:
-        if not value.strip():
+        stripped = value.strip()
+        if not stripped:
             raise ValueError("must not be blank")
-        return value
+        return stripped
 
     @field_validator("reviewer_user_ids")
     @classmethod
     def reviewers_non_blank(cls, value: list[str]) -> list[str]:
-        if any(not item.strip() for item in value):
+        stripped = [item.strip() for item in value]
+        if any(not item for item in stripped):
             raise ValueError("reviewer ids must not be blank")
-        return value
+        return stripped
 
 
 class ApproveRequest(CamelModel):
@@ -59,9 +61,10 @@ class RejectRequest(CamelModel):
     @field_validator("reason")
     @classmethod
     def reason_non_blank(cls, value: str) -> str:
-        if not value.strip():
+        stripped = value.strip()
+        if not stripped:
             raise ValueError("must not be blank")
-        return value
+        return stripped
 
 
 class CancelRequest(RejectRequest):

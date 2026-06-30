@@ -1,5 +1,6 @@
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -24,6 +25,39 @@ from app.schemas.approval import (
 )
 
 FINAL_STATUSES = {"approved", "rejected", "cancelled"}
+CREATE_OPERATION = "POST /api/v1/workspaces/{workspace_id}/approval-requests"
+
+
+@dataclass(frozen=True)
+class DecisionSpec:
+    route_action: str
+    target_status: str
+    event_type: str
+    audit_action: str
+
+
+APPROVE_DECISION = DecisionSpec(
+    route_action="approve",
+    target_status="approved",
+    event_type="ApprovalRequestApproved",
+    audit_action="approval_request.approved",
+)
+REJECT_DECISION = DecisionSpec(
+    route_action="reject",
+    target_status="rejected",
+    event_type="ApprovalRequestRejected",
+    audit_action="approval_request.rejected",
+)
+CANCEL_DECISION = DecisionSpec(
+    route_action="cancel",
+    target_status="cancelled",
+    event_type="ApprovalRequestCancelled",
+    audit_action="approval_request.cancelled",
+)
+
+
+def decision_operation(request_id: str, route_action: str) -> str:
+    return f"POST /api/v1/workspaces/{{workspace_id}}/approval-requests/{request_id}/{route_action}"
 
 
 def request_hash(payload: dict) -> str:
@@ -92,12 +126,11 @@ class ApprovalService:
         actor: CurrentUser,
         idempotency_key: str,
     ) -> dict:
-        operation = "POST /api/v1/workspaces/{workspace_id}/approval-requests"
         payload = body.model_dump(mode="json", by_alias=True)
         payload_hash = request_hash(payload)
 
         with self.db.begin():
-            existing = self.repo.get_idempotency(workspace_id, operation, idempotency_key)
+            existing = self.repo.get_idempotency(workspace_id, CREATE_OPERATION, idempotency_key)
             if existing:
                 self._ensure_same_payload(existing, payload_hash)
                 return existing.response_json
@@ -105,14 +138,14 @@ class ApprovalService:
             request = ApprovalRequest(
                 workspace_id=workspace_id,
                 source_type=body.source_type.value,
-                source_id=sanitize_value(body.source_id.strip()),
-                title=sanitize_value(body.title.strip()),
+                source_id=sanitize_value(body.source_id),
+                title=sanitize_value(body.title),
                 description=sanitize_value(body.description),
                 status="pending",
                 created_by_user_id=actor.user_id,
             )
             request.reviewers = [
-                ApprovalReviewer(reviewer_user_id=sanitize_value(reviewer_id.strip()))
+                ApprovalReviewer(reviewer_user_id=sanitize_value(reviewer_id))
                 for reviewer_id in body.reviewer_user_ids
             ]
             self.db.add(request)
@@ -132,7 +165,7 @@ class ApprovalService:
             self.db.add(
                 IdempotencyKey(
                     workspace_id=workspace_id,
-                    operation=operation,
+                    operation=CREATE_OPERATION,
                     idempotency_key=idempotency_key,
                     request_hash=payload_hash,
                     approval_request_id=request.id,
@@ -155,9 +188,7 @@ class ApprovalService:
             body=body,
             actor=actor,
             idempotency_key=idempotency_key,
-            target_status="approved",
-            event_type="ApprovalRequestApproved",
-            action="approval_request.approved",
+            decision=APPROVE_DECISION,
             comment=sanitize_value(body.comment),
             reason=None,
         )
@@ -176,9 +207,7 @@ class ApprovalService:
             body=body,
             actor=actor,
             idempotency_key=idempotency_key,
-            target_status="rejected",
-            event_type="ApprovalRequestRejected",
-            action="approval_request.rejected",
+            decision=REJECT_DECISION,
             comment=None,
             reason=sanitize_value(body.reason),
         )
@@ -197,9 +226,7 @@ class ApprovalService:
             body=body,
             actor=actor,
             idempotency_key=idempotency_key,
-            target_status="cancelled",
-            event_type="ApprovalRequestCancelled",
-            action="approval_request.cancelled",
+            decision=CANCEL_DECISION,
             comment=None,
             reason=sanitize_value(body.reason),
         )
@@ -211,13 +238,11 @@ class ApprovalService:
         body: ApproveRequest | RejectRequest | CancelRequest,
         actor: CurrentUser,
         idempotency_key: str | None,
-        target_status: str,
-        event_type: str,
-        action: str,
+        decision: DecisionSpec,
         comment: str | None,
         reason: str | None,
     ) -> dict:
-        operation = f"POST /api/v1/workspaces/{{workspace_id}}/approval-requests/{{request_id}}/{target_status}"
+        operation = decision_operation(request_id, decision.route_action)
         payload = body.model_dump(mode="json", by_alias=True)
         payload_hash = request_hash(payload)
 
@@ -238,24 +263,25 @@ class ApprovalService:
                 )
 
             before_status = request.status
-            request.status = target_status
+            decided_at = datetime.now(timezone.utc)
+            request.status = decision.target_status
             request.decided_by_user_id = actor.user_id
-            request.decided_at = datetime.now(timezone.utc)
+            request.decided_at = decided_at
             request.decision_comment = comment
             request.decision_reason = reason
-            request.updated_at = datetime.now(timezone.utc)
+            request.updated_at = decided_at
             self.db.flush()
 
             self._add_audit(
                 workspace_id=workspace_id,
                 request_id=request.id,
                 actor_user_id=actor.user_id,
-                action=action,
+                action=decision.audit_action,
                 before_status=before_status,
-                after_status=target_status,
-                metadata={"decision": target_status},
+                after_status=decision.target_status,
+                metadata={"decision": decision.target_status},
             )
-            self._add_event(request, event_type)
+            self._add_event(request, decision.event_type)
             response = response_for(request)
 
             if idempotency_key:
@@ -307,4 +333,3 @@ class ApprovalService:
     def _ensure_same_payload(self, existing: IdempotencyKey, payload_hash: str) -> None:
         if existing.request_hash != payload_hash:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency payload mismatch")
-
